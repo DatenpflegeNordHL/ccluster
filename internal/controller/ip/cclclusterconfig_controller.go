@@ -70,8 +70,7 @@ type CCLClusterConfigReconciler struct {
 
 	// running holds the charts whose Verifier is being called, including one verify
 	// abandoned at its deadline, so a later pass does not call it again meanwhile.
-	runningMu sync.Mutex
-	running   map[string]bool
+	running sync.Map
 }
 
 // RBAC is what the controller itself needs. A Verifier that reads a kind adds a marker
@@ -171,25 +170,26 @@ func (r *CCLClusterConfigReconciler) verify(
 ) (total int, failing []failure) {
 	log := logf.FromContext(ctx)
 
-	type call struct {
-		result chan error
-		err    error // set instead when the Verifier was not called
-	}
 	charts := r.Verifiers.Charts()
-	calls := make([]call, len(charts))
-	// One point in time for every call, so waiting for each in turn takes as long as the
-	// slowest one, at most timeout plus grace, rather than adding up graces.
-	abandon := time.NewTimer(timeout + grace)
-	defer abandon.Stop()
+	results := make([]chan error, len(charts))
+	// One deadline for every call, so waiting for each in turn takes as long as the
+	// slowest one, at most timeout plus grace, rather than adding up graces. wait also
+	// ends when ctx does.
+	wait, stop := context.WithTimeoutCause(ctx, timeout+grace, fmt.Errorf("timed out after %s", timeout))
+	defer stop()
 	for i, chart := range charts {
-		if !r.startVerifier(chart) {
-			calls[i].err = errStillRunning
+		result := make(chan error, 1)
+		results[i] = result
+		if _, running := r.running.LoadOrStore(chart, struct{}{}); running {
+			result <- errStillRunning
 			continue
 		}
 		verify, _ := r.Verifiers.Lookup(chart)
 		verifyCtx, cancel := context.WithTimeout(ctx, timeout)
-		result := make(chan error, 1)
-		calls[i] = call{result: result}
+		// The call can outlive this pass. The spec holds only values today; the copy keeps
+		// an abandoned call apart from setStatus's patch decode once it gains a map, slice
+		// or pointer field.
+		spec := *spec.DeepCopy()
 		go func() {
 			var err error
 			defer func() {
@@ -200,7 +200,7 @@ func (r *CCLClusterConfigReconciler) verify(
 				}
 				// Cleared before the send, so a pass that has the result never finds the
 				// call still running.
-				r.finishVerifier(chart)
+				r.running.Delete(chart)
 				result <- err
 				cancel()
 			}()
@@ -212,27 +212,17 @@ func (r *CCLClusterConfigReconciler) verify(
 		}()
 	}
 
-	var gaveUp error
 	for i, chart := range charts {
-		err := calls[i].err
-		if calls[i].result != nil {
-			if gaveUp == nil {
-				select {
-				case err = <-calls[i].result:
-				case <-abandon.C:
-					gaveUp = fmt.Errorf("timed out after %s", timeout)
-				case <-ctx.Done():
-					gaveUp = ctx.Err()
-				}
-			}
-			if gaveUp != nil {
-				// A result that is ready wins over the reason for giving up: select picks
-				// at random between ready cases.
-				select {
-				case err = <-calls[i].result:
-				default:
-					err = gaveUp
-				}
+		var err error
+		// A result that is ready wins over the deadline: select picks at random between
+		// ready cases.
+		select {
+		case err = <-results[i]:
+		default:
+			select {
+			case err = <-results[i]:
+			case <-wait.Done():
+				err = context.Cause(wait)
 			}
 		}
 		if err != nil {
@@ -245,28 +235,6 @@ func (r *CCLClusterConfigReconciler) verify(
 // errStillRunning is reported for a chart whose Verifier was abandoned in an earlier pass
 // and has not returned since.
 var errStillRunning = errors.New("still running since an earlier pass")
-
-// startVerifier records that chart's Verifier is being called, and reports false, leaving
-// it alone, if an earlier call has not returned yet.
-func (r *CCLClusterConfigReconciler) startVerifier(chart string) bool {
-	r.runningMu.Lock()
-	defer r.runningMu.Unlock()
-	if r.running[chart] {
-		return false
-	}
-	if r.running == nil {
-		r.running = map[string]bool{}
-	}
-	r.running[chart] = true
-	return true
-}
-
-// finishVerifier records that chart's Verifier call has returned.
-func (r *CCLClusterConfigReconciler) finishVerifier(chart string) {
-	r.runningMu.Lock()
-	defer r.runningMu.Unlock()
-	delete(r.running, chart)
-}
 
 // verifiedCondition turns the verification outcome, and any LoadBalancer label values
 // claimed by more than one Service, into the Verified condition.

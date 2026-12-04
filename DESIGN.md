@@ -488,7 +488,7 @@ LoadBalancers (below):
 
 | Condition | Meaning |
 | --- | --- |
-| `Verified` | `True/ComponentsVerified` when every cluster_base component passes; `False/ComponentsNotVerified` with a message naming each failing chart and its Verifier's error; `False/LoadBalancerConflict` when they all pass but two LoadBalancer Services carry the same `ccluster.nvidia.com/loadbalancer` value. Conflicts are appended to the message either way. |
+| `Verified` | `True/ComponentsVerified` when every cluster_base component passes; `False/ComponentsNotVerified` with a message naming each failing chart and why it failed; `False/LoadBalancerConflict` when they all pass but two LoadBalancer Services carry the same `ccluster.nvidia.com/loadbalancer` value. Conflicts are appended to the message either way. |
 
 A Verifier's error is not a reconcile error: it is the answer, reported rather than retried. The
 operator writes nothing but this status, and its ClusterRole grants nothing but the
