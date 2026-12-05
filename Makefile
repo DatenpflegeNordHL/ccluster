@@ -22,9 +22,10 @@ VERSION   ?=
 # i.e. the tag - but `make check-version` refuses a release whose tag disagrees with it,
 # which is what ties a tag to the commit that carries its changelog.
 RELEASE_VERSION := $(strip $(shell cat VERSION 2>/dev/null))
-# NEXT_VERSION is RELEASE_VERSION with the patch bumped: the version a main-branch build
-# is heading towards, used as the base of the dev chart version so an unreleased build
-# sorts after the release it follows and before the one it precedes.
+# NEXT_VERSION is RELEASE_VERSION with the patch bumped (0.0.1 without a VERSION file): the
+# version a main-branch build is heading towards, so an unreleased build sorts after the
+# release it follows and before the one it precedes. It is the base of DEV_VERSION unless
+# RELEASE_VERSION is a pre-release such as X.Y.Z-rc.K; then nothing reads it.
 NEXT_VERSION := $(shell printf '%s' '$(or $(RELEASE_VERSION),0.0.0)' | awk -F. '{printf "%d.%d.%d", $$1, $$2, $$3+1}')
 # DEV_NUMBER is the number of commits up to HEAD. main is squash-merged and linear, so it
 # grows with every merge and names one commit.
@@ -267,8 +268,10 @@ build-ip: manifests generate fmt vet ## Build the ccluster-ip-operator binary.
 
 # The ccluster CLI reports v$(CLI_VERSION) (see the Release section), with the v of the
 # git tag, so a release binary reports what one built by `go install ...@vX.Y.Z` does:
-# its module version.
-CLI_LDFLAGS = -X github.com/NVIDIA/ccluster/internal/cli.version=v$(CLI_VERSION)
+# its module version. Without VERSION it adds the commit as build metadata,
+# v$(CLI_VERSION)+<sha> (v<next>-dev.<N>+<sha> after a final release), because a branch
+# build can share N with a build of main.
+CLI_LDFLAGS = -X github.com/NVIDIA/ccluster/internal/cli.version=v$(CLI_VERSION)$(if $(VERSION),,+$(GIT_SHA))
 
 .PHONY: build-cli
 build-cli: generate fmt vet ## Build the ccluster CLI as bin/ccluster.
@@ -377,7 +380,7 @@ docker-retag-compute-ssh: require-version ## Retag the pushed ccluster-compute-s
 
 # A main-branch build also tags its images with the version of its charts and ccluster-py.
 .PHONY: docker-tag-dev
-docker-tag-dev: require-history ## Retag all :<sha> images in the registry as :$(DEV_VERSION).
+docker-tag-dev: require-full-history ## Retag all :<sha> images in the registry as :$(DEV_VERSION).
 	$(MAKE) docker-retag VERSION=$(DEV_VERSION)
 
 .PHONY: require-version
@@ -385,11 +388,19 @@ require-version:
 	@[ -n "$(VERSION)" ] || { echo "VERSION is required, e.g. make $(MAKECMDGOALS) VERSION=0.1.0" >&2; exit 1; }
 
 # A shallow clone counts only the commits it has, so a dev build refuses one rather than
-# reuse a number.
+# reuse a number. require-history lets a set VERSION through, as that build is not
+# numbered; docker-tag-dev always tags DEV_VERSION, so it uses require-full-history,
+# which also refuses a tree that is not a git checkout.
 .PHONY: require-history
 require-history:
 	@if [ -z "$(VERSION)" ] && [ "$$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then \
 		echo "make $(MAKECMDGOALS): a dev build needs the full history to number it; fetch it or set VERSION" >&2; exit 1; \
+	fi
+
+.PHONY: require-full-history
+require-full-history:
+	@if [ "$$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then \
+		echo "make $(MAKECMDGOALS): the dev tag is numbered by the commit count, which needs the full git history" >&2; exit 1; \
 	fi
 
 .PHONY: check-version
@@ -721,14 +732,14 @@ helm-lint-catalogs: helm yq ## Lint and render every catalog chart, with its ci/
 
 # Two kinds of build, one set of targets.
 #
-# A main-branch build is keyed by the commit: images are :<sha>, and the charts and the
-# Python package are published as DEV_VERSION, <next>-dev.<N> with N the commit count
-# (0.1.1-dev.201 after v0.1.0; uv writes 0.1.1.dev201), the images also tagged with it by
-# docker-tag-dev, so one string pins a chart, its images and its client. The image tag and
-# CCLUSTER_CATALOG_REVISION inside the charts stay the sha. That is what
-# .github/workflows/main.yml pushes for every merge. The pre-release form keeps dev builds
-# ordered between the release they follow and the one they precede; `helm search --devel`
-# and `pip install --pre` (or an exact pin) are needed to see them.
+# A main-branch build is numbered by its commit count: the charts and the Python package
+# are published as DEV_VERSION, <next>-dev.<N> (0.1.1-dev.201 after v0.1.0; uv writes
+# 0.1.1.dev201), and docker-tag-dev also tags the :<sha> images with it, so one string pins
+# a chart, its images and its client. The image tag and CCLUSTER_CATALOG_REVISION inside
+# the charts stay the sha. That is what .github/workflows/main.yml pushes for every
+# merge. The pre-release form keeps dev builds ordered between the release they follow
+# and the one they precede; `helm search --devel` and `pip install --pre` (or an exact
+# pin) are needed to see them.
 #
 # A release (VERSION=X.Y.Z, set by .github/workflows/release.yml from the GitHub Release's
 # tag) never rebuilds an image: docker-retag-* adds the version tag to the :<sha> manifest
@@ -744,7 +755,7 @@ CHART_VERSION   = $(or $(VERSION),$(DEV_VERSION))
 CHART_IMAGE_TAG = $(or $(VERSION),$(IMG_TAG))
 CATALOG_REV     = $(if $(VERSION),v$(VERSION),$(IMG_TAG))
 # The CLI is versioned as the charts are; its tarballs are named with this bare version,
-# and the binary reports it with a leading v (CLI_LDFLAGS).
+# and the binary reports it with a leading v, plus +<sha> without VERSION (CLI_LDFLAGS).
 CLI_VERSION     = $(CHART_VERSION)
 # uv writes it in PEP 440 spelling (0.1.1-dev.201 -> 0.1.1.dev201, 0.1.0-rc.1 -> 0.1.0rc1).
 PY_VERSION      = $(CHART_VERSION)

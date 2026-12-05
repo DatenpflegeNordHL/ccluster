@@ -110,7 +110,10 @@ from git, so the release PR writes the launcher tag into its `values.yaml` next 
 
 Without an explicit Make variable `VERSION`, packaging uses the development chart, CLI and
 Python versions, image hash and catalog commit. With `VERSION=X.Y.Z`, it stamps release versions and the
-catalog tag. `docker-retag-*` requires an explicit version. Fork workflows pass their own
+catalog tag. Without `VERSION`, the CLI also reports the commit as build metadata, as in
+`v<next>-dev.<N>+<sha>`, because a branch build can share `N` with a build of `main`.
+`docker-tag-dev` always tags the development version, so it refuses a shallow clone even
+with `VERSION` set. `docker-retag-*` requires an explicit version. Fork workflows pass their own
 lowercase `REGISTRY`, as GHCR namespaces must be lowercase.
 
 `make python-build` changes `python/pyproject.toml` through `uv version`. Restore only that
